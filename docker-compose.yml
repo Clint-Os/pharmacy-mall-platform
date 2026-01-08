@@ -1,0 +1,187 @@
+version: '3.8'
+
+services:
+  # PostgreSQL with PostGIS extension
+  postgres:
+    image: postgis/postgis:15-3.3
+    container_name: pharmacy_postgres
+    environment:
+      POSTGRES_DB: pharmacy_mall
+      POSTGRES_USER: pharma_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-pharma_dev_password}
+      POSTGRES_HOST_AUTH_METHOD: md5
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pharma_user -d pharmacy_mall"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pharmacy_network
+
+  # Redis for caching and queue
+  redis:
+    image: redis:7-alpine
+    container_name: pharmacy_redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pharmacy_network
+
+  # MinIO for object storage (S3-compatible)
+  minio:
+    image: minio/minio:latest
+    container_name: pharmacy_minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin123}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - pharmacy_network
+
+  # Django Admin Service
+  django:
+    build:
+      context: ./services/django
+      dockerfile: Dockerfile
+    container_name: pharmacy_django
+    command: python manage.py runserver 0.0.0.0:8001
+    environment:
+      DATABASE_URL: postgresql://pharma_user:${DB_PASSWORD:-pharma_dev_password}@postgres:5432/pharmacy_mall
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_PASSWORD:-minioadmin123}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-dev-secret-key-change-in-production}
+      DEBUG: "True"
+    volumes:
+      - ./services/django:/app
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pharmacy_network
+
+  # FastAPI Core Service
+  fastapi:
+    build:
+      context: ./services/fastapi
+      dockerfile: Dockerfile
+    container_name: pharmacy_fastapi
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    environment:
+      DATABASE_URL: postgresql://pharma_user:${DB_PASSWORD:-pharma_dev_password}@postgres:5432/pharmacy_mall
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_PASSWORD:-minioadmin123}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-jwt-secret-key-change-in-production}
+      ENVIRONMENT: development
+    volumes:
+      - ./services/fastapi:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - pharmacy_network
+
+  # Celery Worker for background tasks
+  celery:
+    build:
+      context: ./services/fastapi
+      dockerfile: Dockerfile
+    container_name: pharmacy_celery
+    command: celery -A app.tasks.celery_app worker --loglevel=info
+    environment:
+      DATABASE_URL: postgresql://pharma_user:${DB_PASSWORD:-pharma_dev_password}@postgres:5432/pharmacy_mall
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_PASSWORD:-minioadmin123}
+    volumes:
+      - ./services/fastapi:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pharmacy_network
+
+  # Celery Beat for scheduled tasks
+  celery-beat:
+    build:
+      context: ./services/fastapi
+      dockerfile: Dockerfile
+    container_name: pharmacy_celery_beat
+    command: celery -A app.tasks.celery_app beat --loglevel=info
+    environment:
+      DATABASE_URL: postgresql://pharma_user:${DB_PASSWORD:-pharma_dev_password}@postgres:5432/pharmacy_mall
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./services/fastapi:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pharmacy_network
+
+  # Nginx (optional for local development)
+  # nginx:
+  #   image: nginx:alpine
+  #   container_name: pharmacy_nginx
+  #   volumes:
+  #     - ./infrastructure/nginx.conf:/etc/nginx/nginx.conf:ro
+  #   ports:
+  #     - "80:80"
+  #   depends_on:
+  #     - fastapi
+  #     - django
+  #   networks:
+  #     - pharmacy_network
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  minio_data:
+    driver: local
+
+networks:
+  pharmacy_network:
+    driver: bridge
